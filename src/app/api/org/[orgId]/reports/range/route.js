@@ -39,6 +39,32 @@ export async function GET(request, { params }) {
     return false;
   }
 
+  // If agentName filter is given, also include any invited (downline) agents
+  let allowedAgentNames = null;
+  if (agentName) {
+    allowedAgentNames = new Set([agentName.trim().toLowerCase()]);
+    try {
+      const agentsSnap = await orgAgentsCol(orgId).get();
+      const parentDoc = agentsSnap.docs.find(
+        d => d.data().agentName?.trim().toLowerCase() === agentName.trim().toLowerCase()
+      );
+      if (parentDoc) {
+        const parentId = parentDoc.id;
+        for (const d of agentsSnap.docs) {
+          const aData = d.data();
+          if (
+            aData.invitedBy === parentId ||
+            (aData.invitedByName && aData.invitedByName.trim().toLowerCase() === agentName.trim().toLowerCase())
+          ) {
+            if (aData.agentName) allowedAgentNames.add(aData.agentName.trim().toLowerCase());
+          }
+        }
+      }
+    } catch {
+      // fallback
+    }
+  }
+
   for (const doc of sessionsSnap.docs) {
     const sData = doc.data() || {};
     const sessionDate = sData.onDate || (doc.id.includes('_') ? doc.id.split('_')[0] : '');
@@ -63,7 +89,8 @@ export async function GET(request, { params }) {
 
     for (const vDoc of vouchersSnap.docs) {
       const v = vDoc.data();
-      if (!agentName || v.agentName?.trim().toLowerCase() === agentName.trim().toLowerCase()) {
+      const vAgentName = v.agentName?.trim().toLowerCase();
+      if (!allowedAgentNames || (vAgentName && allowedAgentNames.has(vAgentName))) {
         allSlips.push({
           ...v,
           onDate: sessionDate,

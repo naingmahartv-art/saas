@@ -16,7 +16,7 @@ export async function PUT(request, { params }) {
     return NextResponse.json({ error: permError.error }, { status: permError.status });
   }
 
-  const { agentName, address, phone, commission, rate } = await request.json();
+  const { agentName, address, phone, commission, rate, invitedBy, invitedByName, referralRate } = await request.json();
 
   if (!agentName?.trim()) {
     return NextResponse.json({ error: 'Agent name is required' }, { status: 400 });
@@ -41,6 +41,9 @@ export async function PUT(request, { params }) {
     phone: phone?.trim() || null,
     commission: parseFloat(commission) || 0,
     rate: parseFloat(rate) || 0,
+    invitedBy: invitedBy || null,
+    invitedByName: invitedByName?.trim() || '',
+    referralRate: parseFloat(referralRate) || 0,
   };
   await ref.update(patch);
 

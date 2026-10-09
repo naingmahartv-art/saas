@@ -240,11 +240,16 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
         const ag = agentMapLookup.get(s.agentName) || agentMapLookup.get(s.agentId);
         const sComms = s.agentCommissions || {};
         const sRates = s.agentRates || {};
-        const comRate =
+        const baseComRate =
           ag && sComms[ag.id] !== undefined && sComms[ag.id] !== null && sComms[ag.id] !== ''
             ? parseFloat(sComms[ag.id])
             : (ag?.commission ?? (isBuy ? 16 : 0));
+
+        const hasInviter = !isBuy && Boolean(ag?.invitedBy && Number(ag?.referralRate) > 0);
+        const refCutRate = hasInviter ? Number(ag.referralRate) : 0;
+        const comRate = hasInviter ? Math.max(0, baseComRate - refCutRate) : baseComRate;
         const comAmt = rawAmount * (comRate / 100);
+        const refCutAmt = hasInviter ? rawAmount * (refCutRate / 100) : 0;
 
         const lAmount = s.luckyNo
           ? getTokenItemsForSlip(s, s.luckyNo)
@@ -283,8 +288,14 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
           isBuy,
           rawAmount,
           saleAmount: displayAmount,
+          baseComRate,
           comRate,
           comAmt,
+          hasInviter,
+          refCutRate,
+          refCutAmt,
+          invitedBy: ag?.invitedBy || null,
+          invitedByName: ag?.invitedByName || '',
           lAmount,
           rate,
           winPayout,
@@ -389,11 +400,23 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
 
   // --- Format 1 Report Data (Name | Amount | Lucky | Total | Type) ---
   const summaryReportData = useMemo(() => {
-    const map = new Map();
+    // 1. Group direct slips by agent
+    const directMap = new Map();
+    // 2. Map of referrals by inviter name: inviterName -> Map<childAgentName, { childName, childSales, rate, refAmt }>
+    const referralsByInviter = new Map();
+
+    // Helper to find an agent by ID or name
+    function findAgent(idOrName) {
+      if (!idOrName) return null;
+      return (
+        agentMapLookup.get(idOrName) ||
+        initialAgents.find((a) => a.id === idOrName || a.agentId === idOrName || a.agentName === idOrName)
+      );
+    }
 
     for (const r of detailedRows) {
       const key = `${r.agentName}_${r.isBuy ? 'B' : 'S'}`;
-      const group = map.get(key) || {
+      const group = directMap.get(key) || {
         agentName: r.agentName,
         isBuy: r.isBuy,
         type: r.isBuy ? 'B' : 'S',
@@ -416,28 +439,152 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
       group.balanceTotal += r.balanceTotal;
       group.cRate = r.comRate;
 
-      map.set(key, group);
+      directMap.set(key, group);
+
+      // Track referral cut to inviter (for non-buy slips with referral cut)
+      if (!r.isBuy && r.refCutAmt > 0 && (r.invitedBy || r.invitedByName)) {
+        const inviterRecord = findAgent(r.invitedBy) || findAgent(r.invitedByName);
+        const inviterName = inviterRecord?.agentName || r.invitedByName || 'Upline';
+
+        if (!referralsByInviter.has(inviterName)) {
+          referralsByInviter.set(inviterName, new Map());
+        }
+        const childMap = referralsByInviter.get(inviterName);
+        const prevChild = childMap.get(r.agentName) || {
+          childName: r.agentName,
+          childSales: 0,
+          rate: r.refCutRate,
+          refAmt: 0,
+        };
+        prevChild.childSales += r.rawAmount;
+        prevChild.refAmt += r.refCutAmt;
+        childMap.set(r.agentName, prevChild);
+      }
     }
 
-    const allRows = [...map.values()].sort((a, b) => {
-      if (a.isBuy !== b.isBuy) return a.isBuy ? 1 : -1;
-      return a.agentName.localeCompare(b.agentName);
-    });
+    // Collect all unique agent names (from direct sales AND inviters who earned referral commission)
+    const allAgentNames = new Set();
+    for (const g of directMap.values()) {
+      if (!g.isBuy) allAgentNames.add(g.agentName);
+    }
+    for (const inviterName of referralsByInviter.keys()) {
+      allAgentNames.add(inviterName);
+    }
 
-    const grandTotals = allRows.reduce(
-      (acc, r) => ({
-        sAmount: acc.sAmount + r.sAmount,
-        lAmount: acc.lAmount + r.lAmount,
-        balanceTotal: acc.balanceTotal + r.balanceTotal,
-      }),
+    const sortedAgentNames = [...allAgentNames].sort((a, b) => a.localeCompare(b));
+
+    const finalRows = [];
+
+    // Process all Sale (S) agents
+    for (const agName of sortedAgentNames) {
+      const directGroup = directMap.get(`${agName}_S`);
+      const childRefsMap = referralsByInviter.get(agName);
+      const childRefs = childRefsMap
+        ? [...childRefsMap.values()].sort((a, b) => a.childName.localeCompare(b.childName))
+        : [];
+
+      if (childRefs.length === 0) {
+        // No referral earnings -> 1 standard row
+        if (directGroup) {
+          finalRows.push({
+            agentName: directGroup.agentName,
+            isBuy: false,
+            type: 'S',
+            sAmount: directGroup.sAmount,
+            lAmount: directGroup.lAmount,
+            balanceTotal: directGroup.balanceTotal,
+            rowStyle: 'normal',
+          });
+        }
+      } else {
+        // Agent has referral earnings -> Multi-line breakdown!
+        // 1. Original / Direct line
+        if (directGroup) {
+          finalRows.push({
+            agentName: `${agName} (Direct)`,
+            rawAgentName: agName,
+            isBuy: false,
+            type: 'S',
+            sAmount: directGroup.sAmount,
+            lAmount: directGroup.lAmount,
+            balanceTotal: directGroup.balanceTotal,
+            rowStyle: 'direct',
+          });
+        }
+
+        // 2. Ref 1, Ref 2, etc. line(s)
+        let totalRefEarned = 0;
+        for (const ref of childRefs) {
+          totalRefEarned += ref.refAmt;
+          finalRows.push({
+            agentName: `  ↳ Ref: ${ref.childName} (${ref.rate}%)`,
+            rawAgentName: agName,
+            isBuy: false,
+            type: 'Ref',
+            sAmount: ref.childSales,
+            lAmount: 0,
+            balanceTotal: ref.refAmt, // positive referral commission earned
+            rowStyle: 'ref',
+          });
+        }
+
+        // 3. Total line
+        const directBal = directGroup ? directGroup.balanceTotal : 0;
+        const directSales = directGroup ? directGroup.sAmount : 0;
+        const directLucky = directGroup ? directGroup.lAmount : 0;
+        const netBal = directBal - totalRefEarned; // Referral commission reduces amount agent owes to house
+
+        finalRows.push({
+          agentName: `${agName} Total`,
+          rawAgentName: agName,
+          isBuy: false,
+          type: 'S',
+          sAmount: directSales,
+          lAmount: directLucky,
+          balanceTotal: netBal,
+          rowStyle: 'total',
+        });
+      }
+    }
+
+    // Append Buy (B) groups (Offloads, Buyers)
+    const buyGroups = [...directMap.values()]
+      .filter((g) => g.isBuy)
+      .sort((a, b) => a.agentName.localeCompare(b.agentName));
+
+    for (const bGroup of buyGroups) {
+      finalRows.push({
+        agentName: bGroup.agentName,
+        isBuy: true,
+        type: 'B',
+        sAmount: bGroup.sAmount,
+        lAmount: bGroup.lAmount,
+        balanceTotal: bGroup.balanceTotal,
+        rowStyle: 'normal',
+      });
+    }
+
+    // Grand Totals:
+    // Only sum the 'normal', 'total', and 'buy' lines so we don't double-count rows!
+    const grandTotals = finalRows.reduce(
+      (acc, r) => {
+        if (r.rowStyle === 'normal' || r.rowStyle === 'total') {
+          return {
+            sAmount: acc.sAmount + r.sAmount,
+            lAmount: acc.lAmount + r.lAmount,
+            balanceTotal: acc.balanceTotal + r.balanceTotal,
+          };
+        }
+        return acc;
+      },
       { sAmount: 0, lAmount: 0, balanceTotal: 0 }
     );
 
     return {
-      rows: allRows,
+      rows: finalRows,
       grandTotals,
     };
-  }, [detailedRows]);
+  }, [detailedRows, initialAgents, agentMapLookup]);
 
   const totals = useMemo(() => {
     return detailedRows.reduce(
@@ -454,6 +601,137 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
     );
   }, [detailedRows]);
 
+  // --- Dedicated Commission-Only Report Data (Separating Direct & Downline Referral Commissions) ---
+  const commissionReportData = useMemo(() => {
+    // 1. Calculate sales per agent from detailedRows (sales only, excluding buy offloads)
+    const agentSalesMap = new Map();
+    for (const r of detailedRows) {
+      if (r.isBuy) continue;
+      const name = r.agentName;
+      if (!name || name === 'Unknown') continue;
+      const prev = agentSalesMap.get(name) || {
+        agentName: name,
+        salesAmount: 0,
+        comRate: r.comRate,
+      };
+      prev.salesAmount += r.rawAmount;
+      prev.comRate = r.comRate;
+      agentSalesMap.set(name, prev);
+    }
+
+    // Helper to find an agent by ID or name
+    function findAgent(idOrName) {
+      if (!idOrName) return null;
+      return (
+        agentMapLookup.get(idOrName) ||
+        initialAgents.find((a) => a.id === idOrName || a.agentId === idOrName || a.agentName === idOrName)
+      );
+    }
+
+    // 2. Track statements by recipient agent
+    const statementMap = new Map();
+
+    function getOrCreateStatement(agentName) {
+      if (!statementMap.has(agentName)) {
+        statementMap.set(agentName, {
+          agentName,
+          directRow: null,
+          referralRows: [],
+          totalCommission: 0,
+          directSales: 0,
+        });
+      }
+      return statementMap.get(agentName);
+    }
+
+    // Process every selling agent
+    for (const [sellerName, salesData] of agentSalesMap.entries()) {
+      const sellerRecord = findAgent(sellerName);
+      const baseRate = salesData.comRate;
+      const sales = salesData.salesAmount;
+
+      const hasInviter = Boolean(sellerRecord?.invitedBy && Number(sellerRecord?.referralRate) > 0);
+      const referralRate = hasInviter ? Number(sellerRecord.referralRate) : 0;
+      const netRate = hasInviter ? Math.max(0, baseRate - referralRate) : baseRate;
+      const directComAmt = sales * (netRate / 100);
+
+      const inviterRecord = hasInviter ? findAgent(sellerRecord.invitedBy) : null;
+      const inviterName = inviterRecord?.agentName || sellerRecord?.invitedByName || 'Upline Agent';
+
+      // Record direct row for seller
+      const sellerStmt = getOrCreateStatement(sellerName);
+      sellerStmt.directSales += sales;
+      sellerStmt.totalCommission += directComAmt;
+      sellerStmt.directRow = {
+        agentName: sellerName,
+        type: 'direct',
+        description: 'Direct Sales Commission (ကိုယ်တိုင်ရောင်း)',
+        note: hasInviter ? `Total: ${baseRate}% - Upline Cut: ${referralRate}%` : `Full Rate: ${baseRate}%`,
+        salesAmount: sales,
+        rate: netRate,
+        commissionAmount: directComAmt,
+      };
+
+      // If inviter exists, record referral cut to inviter
+      if (hasInviter && referralRate > 0) {
+        const referralComAmt = sales * (referralRate / 100);
+        const inviterStmt = getOrCreateStatement(inviterName);
+        inviterStmt.totalCommission += referralComAmt;
+        inviterStmt.referralRows.push({
+          agentName: inviterName,
+          type: 'referral',
+          sourceAgentName: sellerName,
+          description: `Referral / Downline Commission (ဖိတ်ခေါ်မှု ကော်မရှင်)`,
+          note: `From ${sellerName}'s sales (${fmt2(sales)})`,
+          salesAmount: sales,
+          rate: referralRate,
+          commissionAmount: referralComAmt,
+        });
+      }
+    }
+
+    // Convert map to sorted array
+    let statements = [...statementMap.values()].filter(
+      (s) => s.directRow !== null || s.referralRows.length > 0
+    );
+
+    // If an agent filter is active, only show that agent's statement
+    if (selectedAgent) {
+      statements = statements.filter(
+        (s) => s.agentName.trim().toLowerCase() === selectedAgent.trim().toLowerCase()
+      );
+    }
+
+    statements.sort((a, b) => a.agentName.localeCompare(b.agentName));
+
+    // Calculate grand totals across all displayed statements
+    let totalSales = 0;
+    let totalDirectCommission = 0;
+    let totalReferralCommission = 0;
+    let totalCommissionPayout = 0;
+
+    for (const s of statements) {
+      if (s.directRow) {
+        totalSales += s.directRow.salesAmount;
+        totalDirectCommission += s.directRow.commissionAmount;
+      }
+      for (const ref of s.referralRows) {
+        totalReferralCommission += ref.commissionAmount;
+      }
+      totalCommissionPayout += s.totalCommission;
+    }
+
+    return {
+      statements,
+      grandTotals: {
+        totalSales,
+        totalDirectCommission,
+        totalReferralCommission,
+        totalCommissionPayout,
+      },
+    };
+  }, [detailedRows, initialAgents, agentMapLookup, selectedAgent]);
+
   // --- Exports ---
   function exportCsv(tabName) {
     let rows = [];
@@ -462,7 +740,8 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
       rows.push([`Period Report (${dateLabel})`]);
       rows.push(['Name', 'Amount', 'Lucky', 'Total', 'Type']);
       for (const r of summaryReportData.rows) {
-        rows.push([r.agentName, fmt2(r.sAmount), r.lAmount > 0 ? r.lAmount : '', fmt2(r.balanceTotal), r.type]);
+        const balStr = r.rowStyle === 'ref' ? `+${fmt2(r.balanceTotal)}` : fmt2(r.balanceTotal);
+        rows.push([r.agentName, fmt2(r.sAmount), r.lAmount > 0 ? r.lAmount : '', balStr, r.type]);
       }
       rows.push(['', fmt2(summaryReportData.grandTotals.sAmount), summaryReportData.grandTotals.lAmount > 0 ? summaryReportData.grandTotals.lAmount : '', fmt2(summaryReportData.grandTotals.balanceTotal), '']);
     } else if (tabName === 'matrix') {
@@ -485,6 +764,52 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
         rows.push(['', `${ag.agentName} Total`, '', '', '', '', '', '', fmt2(ag.agentTotalNet), '']);
       }
       rows.push(['', 'Grand Total', '', '', '', '', '', '', fmt2(matrixGrandTotal), '']);
+    } else if (tabName === 'commission') {
+      const dateLabel = dates.from === dates.to ? dates.from : `${dates.from} ~ ${dates.to}`;
+      rows.push([`Commission Settlement Report (${dateLabel})`]);
+      rows.push(['Agent Name', 'Commission Type', 'Source / Note', 'Sales Amount', 'Rate %', 'Commission Amount', 'Total Payout']);
+      for (const stmt of commissionReportData.statements) {
+        if (stmt.directRow) {
+          rows.push([
+            stmt.agentName,
+            'Direct Sales',
+            stmt.directRow.note,
+            fmt2(stmt.directRow.salesAmount),
+            `${stmt.directRow.rate}%`,
+            fmt2(stmt.directRow.commissionAmount),
+            '',
+          ]);
+        }
+        for (const ref of stmt.referralRows) {
+          rows.push([
+            stmt.agentName,
+            'Referral / Downline Cut',
+            ref.note,
+            fmt2(ref.salesAmount),
+            `${ref.rate}%`,
+            fmt2(ref.commissionAmount),
+            '',
+          ]);
+        }
+        rows.push([
+          '',
+          `${stmt.agentName} Subtotal`,
+          '',
+          fmt2(stmt.directSales),
+          '',
+          '',
+          fmt2(stmt.totalCommission),
+        ]);
+      }
+      rows.push([
+        'Grand Total',
+        '',
+        '',
+        fmt2(commissionReportData.grandTotals.totalSales),
+        '',
+        '',
+        fmt2(commissionReportData.grandTotals.totalCommissionPayout),
+      ]);
     } else if (tabName === 'byAgent') {
       rows.push(['AgentName', 'Vouchers', 'Sale Amount', 'Com Amt', 'L Amount', 'Win Payout', 'Com + L', 'Balance Total']);
       for (const g of byAgentGroups) {
@@ -512,11 +837,12 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
       title = `Period Report (${dateLabel})`;
       head = [['Name', 'Amount', 'Lucky', 'Total', 'Type']];
       for (const r of summaryReportData.rows) {
+        const balStr = r.rowStyle === 'ref' ? `+${fmt2(r.balanceTotal)}` : fmt2(r.balanceTotal);
         bodyRows.push([
           r.agentName,
           fmt2(r.sAmount),
           r.lAmount > 0 ? String(r.lAmount) : '',
-          fmt2(r.balanceTotal),
+          balStr,
           r.type || 'S',
         ]);
       }
@@ -543,6 +869,47 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
         }
       }
       bodyRows.push(['', 'Grand Total', '', '', fmt2(matrixGrandTotal), '']);
+    } else if (tabName === 'commission') {
+      title = 'Commission Settlement Report (Pure Commission)';
+      head = [['Agent Name', 'Type / Details', 'Sales Amount', 'Rate %', 'Commission Amount', 'Total Payout']];
+      for (const stmt of commissionReportData.statements) {
+        if (stmt.directRow) {
+          bodyRows.push([
+            stmt.agentName,
+            `Direct: ${stmt.directRow.note}`,
+            fmt2(stmt.directRow.salesAmount),
+            `${stmt.directRow.rate}%`,
+            fmt2(stmt.directRow.commissionAmount),
+            '',
+          ]);
+        }
+        for (const ref of stmt.referralRows) {
+          bodyRows.push([
+            stmt.agentName,
+            `Referral: ${ref.note}`,
+            fmt2(ref.salesAmount),
+            `${ref.rate}%`,
+            fmt2(ref.commissionAmount),
+            '',
+          ]);
+        }
+        bodyRows.push([
+          `[${stmt.agentName} Total]`,
+          '',
+          fmt2(stmt.directSales),
+          '',
+          '',
+          fmt2(stmt.totalCommission),
+        ]);
+      }
+      bodyRows.push([
+        'Grand Total',
+        '',
+        fmt2(commissionReportData.grandTotals.totalSales),
+        '',
+        '',
+        fmt2(commissionReportData.grandTotals.totalCommissionPayout),
+      ]);
     } else if (tabName === 'byAgent') {
       title = 'Agent Breakdown Report';
       head = [['AgentName', 'Vouchers', 'Sale Amount', 'Com Amt', 'L Amount', 'Win Payout', 'Com + L', 'Balance Total']];
@@ -853,6 +1220,17 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('commission')}
+            className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition cursor-pointer ${
+              activeTab === 'commission'
+                ? 'border-indigo-600 text-indigo-600 bg-white rounded-t-xl shadow-sm'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            💰 Commission Report
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('byAgent')}
             className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition cursor-pointer ${
               activeTab === 'byAgent'
@@ -916,25 +1294,58 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
                               </td>
                             </tr>
                           ) : (
-                            summaryReportData.rows.map((r, idx) => (
-                              <tr key={`${r.agentName}_${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition">
-                                <td className="py-2.5 px-4 font-semibold text-slate-900 dark:text-slate-100">
-                                  {r.agentName}
-                                </td>
-                                <td className="py-2.5 px-4 text-right font-mono font-bold text-slate-900 dark:text-slate-100">
-                                  {fmt2(r.sAmount)}
-                                </td>
-                                <td className="py-2.5 px-4 text-right font-mono text-slate-800 dark:text-slate-200">
-                                  {r.lAmount > 0 ? fmt2(r.lAmount) : ''}
-                                </td>
-                                <td className={`py-2.5 px-4 text-right font-mono font-bold ${r.balanceTotal < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-100'}`}>
-                                  {fmt2(r.balanceTotal)}
-                                </td>
-                                <td className="py-2.5 px-4 text-center font-semibold text-slate-600 dark:text-slate-400">
-                                  {r.type || (r.isBuy ? 'B' : 'S')}
-                                </td>
-                              </tr>
-                            ))
+                            summaryReportData.rows.map((r, idx) => {
+                              const isRef = r.rowStyle === 'ref';
+                              const isDirect = r.rowStyle === 'direct';
+                              const isTotal = r.rowStyle === 'total';
+
+                              return (
+                                <tr
+                                  key={`${r.agentName}_${idx}`}
+                                  className={`transition ${
+                                    isRef
+                                      ? 'bg-amber-50/50 dark:bg-amber-950/20 text-amber-900 dark:text-amber-200'
+                                      : isTotal
+                                      ? 'bg-slate-100/80 dark:bg-slate-800/60 font-bold border-t border-b border-slate-300 dark:border-slate-700'
+                                      : isDirect
+                                      ? 'hover:bg-slate-50 dark:hover:bg-slate-800/40 font-semibold'
+                                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                                  }`}
+                                >
+                                  <td className={`py-2.5 px-4 ${isRef ? 'pl-8 font-medium text-amber-800 dark:text-amber-300' : isTotal ? 'font-bold text-indigo-700 dark:text-indigo-300' : 'font-semibold text-slate-900 dark:text-slate-100'}`}>
+                                    {r.agentName}
+                                  </td>
+                                  <td className={`py-2.5 px-4 text-right font-mono ${isTotal ? 'font-black' : isRef ? 'text-slate-500 dark:text-slate-400 font-medium' : 'font-bold'} text-slate-900 dark:text-slate-100`}>
+                                    {fmt2(r.sAmount)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right font-mono text-slate-800 dark:text-slate-200">
+                                    {r.lAmount > 0 ? fmt2(r.lAmount) : ''}
+                                  </td>
+                                  <td
+                                    className={`py-2.5 px-4 text-right font-mono ${isTotal ? 'font-black text-sm' : 'font-bold'} ${
+                                      isRef
+                                        ? 'text-amber-600 dark:text-amber-400'
+                                        : r.balanceTotal < 0
+                                        ? 'text-rose-600 dark:text-rose-400'
+                                        : 'text-slate-900 dark:text-slate-100'
+                                    }`}
+                                  >
+                                    {isRef ? `+${fmt2(r.balanceTotal)}` : fmt2(r.balanceTotal)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-center">
+                                    {isRef ? (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
+                                        Ref
+                                      </span>
+                                    ) : (
+                                      <span className="font-semibold text-slate-600 dark:text-slate-400">
+                                        {r.type || (r.isBuy ? 'B' : 'S')}
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })
                           )}
 
                           {/* Grand Total Row with double underline */}
@@ -1087,6 +1498,176 @@ export default function ReportsManager({ orgId, initialAgents = [] }) {
                         )}
                       </tbody>
                     </table>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB: COMMISSION ONLY REPORT */}
+              {activeTab === 'commission' && (
+                <div className="max-w-5xl mx-auto space-y-6 font-sans">
+                  {/* Informational banner */}
+                  <div className="bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <h3 className="text-sm font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-2">
+                        <span>💰</span> Commission Settlement Statement (သီးသန့် ကော်မရှင် အစီရင်ခံစာ)
+                      </h3>
+                      <p className="text-xs text-indigo-700 dark:text-indigo-300 mt-0.5">
+                        Pure commission accounting showing direct sales commissions and upline referral/downline commissions without mixing win payouts (ပေါက်ကြေး).
+                      </p>
+                    </div>
+                    <div className="text-xs font-mono font-semibold px-3 py-1 bg-white dark:bg-slate-900 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-950 dark:text-indigo-100">
+                      Period: {dates.from} ~ {dates.to}
+                    </div>
+                  </div>
+
+                  {/* Summary Stat Mini-Cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Total Sales Volume</span>
+                      <p className="text-xl font-black text-slate-900 dark:text-slate-100 font-mono mt-1">
+                        {fmt2(commissionReportData.grandTotals.totalSales)}
+                      </p>
+                    </div>
+                    <div className="bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Direct Sales Commission</span>
+                      <p className="text-xl font-black text-indigo-600 dark:text-indigo-400 font-mono mt-1">
+                        {fmt2(commissionReportData.grandTotals.totalDirectCommission)}
+                      </p>
+                    </div>
+                    <div className="bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Referral / Downline Cut</span>
+                      <p className="text-xl font-black text-amber-600 dark:text-amber-400 font-mono mt-1">
+                        {fmt2(commissionReportData.grandTotals.totalReferralCommission)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Statements Table */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left border-collapse min-w-[700px]">
+                        <thead>
+                          <tr className="bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-slate-700 uppercase tracking-wider text-[11px]">
+                            <th className="py-3 px-4">Agent Name</th>
+                            <th className="py-3 px-4">Commission Type / Description</th>
+                            <th className="py-3 px-4 text-right">Sales Amount (ရောင်းကြေး)</th>
+                            <th className="py-3 px-4 text-center">Rate (%)</th>
+                            <th className="py-3 px-4 text-right">Commission (ကော်မရှင်)</th>
+                            <th className="py-3 px-4 text-right">Agent Payout (ရငွေစုစုပေါင်း)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {commissionReportData.statements.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="py-10 text-center text-slate-400 text-xs">
+                                No commission data found for the selected period.
+                              </td>
+                            </tr>
+                          ) : (
+                            commissionReportData.statements.map((stmt) => (
+                              <React.Fragment key={stmt.agentName}>
+                                {/* Direct Sales Row (if agent had sales) */}
+                                {stmt.directRow && (
+                                  <tr className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition">
+                                    <td className="py-3 px-4 font-bold text-slate-900 dark:text-slate-100">
+                                      {stmt.agentName}
+                                    </td>
+                                    <td className="py-3 px-4">
+                                      <div className="flex items-center gap-2">
+                                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                          Direct Sales
+                                        </span>
+                                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                          {stmt.directRow.note}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="py-3 px-4 text-right font-mono font-semibold text-slate-800 dark:text-slate-200">
+                                      {fmt2(stmt.directRow.salesAmount)}
+                                    </td>
+                                    <td className="py-3 px-4 text-center font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                                      {stmt.directRow.rate}%
+                                    </td>
+                                    <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-slate-100">
+                                      {fmt2(stmt.directRow.commissionAmount)}
+                                    </td>
+                                    <td className="py-3 px-4 text-right"></td>
+                                  </tr>
+                                )}
+
+                                {/* Referral / Downline Rows */}
+                                {stmt.referralRows.map((ref, rIdx) => (
+                                  <tr key={`${stmt.agentName}_ref_${rIdx}`} className="bg-amber-50/30 dark:bg-amber-950/10 hover:bg-amber-50/60 dark:hover:bg-amber-950/20 transition">
+                                    <td className="py-2.5 px-4 font-semibold text-slate-800 dark:text-slate-200 pl-8">
+                                      <span className="text-amber-500 font-bold mr-1.5">↳</span> {stmt.agentName}
+                                    </td>
+                                    <td className="py-2.5 px-4">
+                                      <div className="flex items-center gap-2">
+                                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
+                                          Referral / Downline Cut
+                                        </span>
+                                        <span className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                                          {ref.note}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right font-mono text-slate-600 dark:text-slate-400">
+                                      {fmt2(ref.salesAmount)}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-center font-mono font-bold text-amber-600 dark:text-amber-400">
+                                      {ref.rate}%
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right font-mono font-bold text-amber-700 dark:text-amber-300">
+                                      {fmt2(ref.commissionAmount)}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right"></td>
+                                  </tr>
+                                ))}
+
+                                {/* Agent Subtotal Row */}
+                                <tr className="bg-slate-50/80 dark:bg-slate-800/50 border-t border-b border-slate-200 dark:border-slate-700 font-bold text-slate-900 dark:text-slate-100">
+                                  <td colSpan={2} className="py-2.5 px-4 text-right font-sans text-xs">
+                                    <span className="text-indigo-600 dark:text-indigo-400 font-extrabold">{stmt.agentName}</span> Total Commission Payout:
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-600 dark:text-slate-400">
+                                    {fmt2(stmt.directSales)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-center text-slate-400">-</td>
+                                  <td className="py-2.5 px-4 text-right font-mono text-xs text-slate-600 dark:text-slate-400">
+                                    {fmt2(stmt.totalCommission)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right font-mono font-black text-sm text-indigo-600 dark:text-indigo-400 bg-indigo-50/50 dark:bg-indigo-950/30">
+                                    {fmt2(stmt.totalCommission)}
+                                  </td>
+                                </tr>
+                              </React.Fragment>
+                            ))
+                          )}
+                        </tbody>
+                        {/* Grand Total Footer */}
+                        {commissionReportData.statements.length > 0 && (
+                          <tfoot>
+                            <tr className="bg-slate-900 text-white font-extrabold text-sm border-t-2 border-slate-900">
+                              <td colSpan={2} className="py-3 px-4 text-right tracking-wide">
+                                Grand Total Commission Payout:
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono font-black text-slate-200">
+                                {fmt2(commissionReportData.grandTotals.totalSales)}
+                              </td>
+                              <td className="py-3 px-4 text-center text-slate-400">-</td>
+                              <td className="py-3 px-4 text-right font-mono font-black text-slate-200">
+                                {fmt2(commissionReportData.grandTotals.totalCommissionPayout)}
+                              </td>
+                              <td className="py-3 px-4 text-right">
+                                <span className="inline-block font-mono font-black text-base text-emerald-400 border-b-2 border-emerald-400 pb-0.5">
+                                  {fmt2(commissionReportData.grandTotals.totalCommissionPayout)}
+                                </span>
+                              </td>
+                            </tr>
+                          </tfoot>
+                        )}
+                      </table>
+                    </div>
                   </div>
                 </div>
               )}

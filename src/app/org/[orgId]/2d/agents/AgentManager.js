@@ -16,6 +16,8 @@ const emptyForm = {
   phone: '',
   commission: '',
   rate: '',
+  invitedBy: '',
+  referralRate: '',
 };
 
 export default function AgentManager({ orgId, initialAgents, activeSession, machines = [] }) {
@@ -127,6 +129,8 @@ export default function AgentManager({ orgId, initialAgents, activeSession, mach
       phone: agent.phone || '',
       commission: currCom,
       rate: currRate,
+      invitedBy: agent.invitedBy || '',
+      referralRate: agent.referralRate !== undefined && agent.referralRate !== null && agent.referralRate !== '' ? agent.referralRate : '',
     });
     setError('');
   }
@@ -145,6 +149,10 @@ export default function AgentManager({ orgId, initialAgents, activeSession, mach
     const isOffline = getOfflineMode(orgId) || (typeof navigator !== 'undefined' && navigator.onLine === false);
     const targetAgentId = editingId || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `ag_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
 
+    const inviterAgent = form.invitedBy ? agents.find(a => a.id === form.invitedBy || a.agentId === form.invitedBy) : null;
+    const invitedByName = inviterAgent ? inviterAgent.agentName : '';
+    const refRateNum = form.referralRate !== '' ? parseFloat(form.referralRate) : 0;
+
     let savedAgent = {
       id: targetAgentId,
       agentId: targetAgentId,
@@ -154,6 +162,9 @@ export default function AgentManager({ orgId, initialAgents, activeSession, mach
       phone: form.phone.trim(),
       commission: form.commission !== '' ? parseFloat(form.commission) : 0,
       rate: form.rate !== '' ? parseFloat(form.rate) : 80,
+      invitedBy: form.invitedBy || null,
+      invitedByName,
+      referralRate: refRateNum,
       status: 'active',
       updatedAt: Date.now(),
     };
@@ -174,6 +185,9 @@ export default function AgentManager({ orgId, initialAgents, activeSession, mach
             phone: form.phone,
             commission: form.commission,
             rate: form.rate,
+            invitedBy: form.invitedBy || null,
+            invitedByName,
+            referralRate: refRateNum,
           }),
         });
         const data = await res.json();
@@ -432,6 +446,70 @@ export default function AgentManager({ orgId, initialAgents, activeSession, mach
                 </div>
               </div>
 
+              {/* Inviter & Referral Cut */}
+              <div className="border-t border-gray-100 dark:border-slate-800 pt-3 space-y-3">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-semibold text-gray-700 dark:text-slate-300">
+                      Invited By / Upline (ဖိတ်ခေါ်သူ)
+                    </label>
+                    <span className="text-[10px] text-gray-400">Optional</span>
+                  </div>
+                  <select
+                    name="invitedBy"
+                    value={form.invitedBy}
+                    onChange={handleChange}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white dark:bg-slate-800 text-gray-900 dark:text-slate-100"
+                  >
+                    <option value="">-- None (Direct Agent) --</option>
+                    {agents
+                      .filter(a => a.id !== editingId && a.agentId !== editingId)
+                      .map(a => (
+                        <option key={a.id || a.agentId} value={a.id || a.agentId}>
+                          {a.agentName}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                {form.invitedBy && (
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 dark:text-slate-300 mb-1">
+                      Inviter Cut % (ဖိတ်ခေါ်သူ ရမည့် ကော်မရှင် %)
+                    </label>
+                    <input
+                      name="referralRate"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      max="100"
+                      value={form.referralRate}
+                      onChange={handleChange}
+                      placeholder="e.g. 5 or 6"
+                      className="w-full px-3 py-2 text-sm border border-gray-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white dark:bg-slate-800 text-gray-900 dark:text-slate-100 font-mono"
+                    />
+                    {form.commission !== '' && (
+                      <div className="mt-2 p-2 bg-indigo-50 dark:bg-indigo-950/40 rounded-lg border border-indigo-100 dark:border-indigo-900 text-xs space-y-1">
+                        <div className="flex justify-between text-indigo-700 dark:text-indigo-300">
+                          <span>Total Commission:</span>
+                          <strong className="font-mono">{parseFloat(form.commission) || 0}%</strong>
+                        </div>
+                        <div className="flex justify-between text-indigo-700 dark:text-indigo-300">
+                          <span>Inviter Cut:</span>
+                          <strong className="font-mono">-{parseFloat(form.referralRate) || 0}%</strong>
+                        </div>
+                        <div className="flex justify-between text-indigo-900 dark:text-indigo-100 font-bold border-t border-indigo-200 dark:border-indigo-800 pt-1">
+                          <span>Agent Net Rate:</span>
+                          <strong className="font-mono text-emerald-600 dark:text-emerald-400">
+                            {Math.max(0, (parseFloat(form.commission) || 0) - (parseFloat(form.referralRate) || 0)).toFixed(2)}%
+                          </strong>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {error && (
                 <p className="text-sm text-red-600 bg-red-50 dark:bg-red-950/50 rounded-lg px-3 py-2">{error}</p>
               )}
@@ -506,6 +584,13 @@ export default function AgentManager({ orgId, initialAgents, activeSession, mach
                         >
                           <td className="px-5 py-3 font-sans">
                             <p className="font-semibold text-gray-900 dark:text-slate-100">{agent.agentName}</p>
+                            {agent.invitedBy && (
+                              <div className="mt-1">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                                  ↳ Upline: {agent.invitedByName || agents.find(x => x.id === agent.invitedBy || x.agentId === agent.invitedBy)?.agentName || 'Agent'} ({agent.referralRate || 0}%)
+                                </span>
+                              </div>
+                            )}
                             {agent.address && (
                               <p className="text-xs text-gray-400 mt-0.5 truncate max-w-[160px] font-normal">{agent.address}</p>
                             )}
