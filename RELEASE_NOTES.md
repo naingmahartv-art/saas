@@ -1,3 +1,26 @@
+# Release Notes - SaaS Platform v1.4.2
+
+**Release Date:** October 09, 2026  
+**Build Artifacts:** `SaaS-Platform-Setup-1.4.2.exe` (Windows x64)
+
+---
+
+## 🌟 Highlights & Features in v1.4.2
+
+### 1. 👥 Multi-Line Referral & Downline Commission Breakdown in Reports
+- **Multi-Line Breakdown**: Agents who earn referral commissions from downline agents now display separate lines in the Period Report (Format 1):
+  - Direct Sales Line (`agent (Direct)`)
+  - Referral Commission Line (`↳ Ref: DownlineAgent (Rate%)` with `+Amount` and `Ref` badge)
+  - Total Line (`agent Total` with net payable balance)
+- **Automatic Net Commission for Downlines**: Downline agents' commissions are automatically reduced by their inviter's cut percentage.
+- **Dedicated Commission Report Tab**: Added pure commission accounting tab across Daily, Weekly, Monthly, and Custom Range views.
+- **CSV & PDF Exports**: Full support for multi-line referral breakdowns in exported reports.
+
+### 2. 📦 Version Bump
+- Synchronized package versions across root web app and desktop shell to `v1.4.2`.
+
+---
+
 # Release Notes - SaaS Platform v1.4.1
 
 **Release Date:** September 28, 2026  
